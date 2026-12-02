@@ -12,10 +12,8 @@ Extra executables (e.g. opennow-core) are installed next to the main binary unde
 import gzip
 import io
 import json
-import struct
 import sys
 import tarfile
-import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,13 +47,6 @@ def ar(members):
     return bytes(out)
 
 
-def solid_png(size, rgb):
-    row = b"\x00" + bytes(rgb) * size
-    chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(row * size)) + chunk(b"IEND", b""))
-
-
 def main():
     binary, out_dir, extras = Path(sys.argv[1]), Path(sys.argv[2]), [Path(p) for p in sys.argv[3:]]
     appinfo = json.loads((ROOT / "pkg/appinfo.json").read_text())
@@ -65,7 +56,7 @@ def main():
     data = [
         (f"{app_dir}/appinfo.json", json.dumps(appinfo, indent=2).encode(), 0o644),
         (f"{app_dir}/{appinfo['main']}", binary.read_bytes(), 0o755),
-        (f"{app_dir}/icon.png", solid_png(80, (0x76, 0xB9, 0x00)), 0o644),
+        (f"{app_dir}/icon.png", (ROOT / "pkg/icon.png").read_bytes(), 0o644),
         # The Inter fonts are compiled into the app binary; OFL 1.1 requires its text to travel with them.
         (f"{app_dir}/licenses/OFL-Inter.txt", (ROOT / "assets/fonts/OFL.txt").read_bytes(), 0o644),
         (f"usr/palm/packages/{app_id}/packageinfo.json", json.dumps(packageinfo, indent=2).encode(), 0o644),
