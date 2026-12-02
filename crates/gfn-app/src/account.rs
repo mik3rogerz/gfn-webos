@@ -84,8 +84,37 @@ impl Game {
     }
 }
 
+/// One sign-in provider offered on the provider-choice screen: NVIDIA, or a GeForce NOW alliance
+/// partner (a regional operator such as Digevo).
+#[derive(Debug, Clone)]
+pub struct ProviderChoice {
+    pub idp_id: String,
+    pub code: String,
+    pub display_name: String,
+}
+
+/// The UI's answer to [`Progress::ChooseProvider`].
+#[derive(Debug, Clone)]
+pub enum ProviderPrompt {
+    /// Sign in with this provider's `idpId`.
+    Pick(String),
+    /// Load the provider list again.
+    Retry,
+    /// Abandon sign-in.
+    Cancel,
+}
+
 pub enum Progress {
     Starting(String),
+    /// Discovery offered more than one sign-in provider (NVIDIA and one or more alliance
+    /// partners), or it came back degraded. The UI lets the user pick one and answers on `reply`.
+    /// `degraded` carries a message when the list could not be loaded in full.
+    ChooseProvider {
+        providers: Vec<ProviderChoice>,
+        default: Option<String>,
+        degraded: Option<String>,
+        reply: Sender<ProviderPrompt>,
+    },
     SignIn { code: String, uri: String, uri_complete: String },
     /// A message on `sign_out` signs this account out and starts a new sign-in.
     SignedIn { core: Arc<CoreClient>, user: String, scope: Value, sign_out: Sender<()> },
@@ -144,10 +173,15 @@ fn run(
     };
     loop {
         let session = signed_in_session(&call, quit, send)?;
+        let provider = &session["session"]["provider"];
         let scope = json!({
             "generation": session["generation"],
             "userId": session["session"]["user"]["userId"],
-            "providerIdpId": session["session"]["provider"]["idpId"],
+            "providerIdpId": provider["idpId"],
+            // Shown in Settings so the user can confirm which provider the session uses. These
+            // are service names (for example "NVIDIA" or "Digevo"), not account data.
+            "providerCode": provider["code"],
+            "providerDisplayName": provider["displayName"],
         });
         let user = session["session"]["user"]["displayName"].as_str().unwrap_or("").to_owned();
         let (sign_out, sign_outs) = std::sync::mpsc::channel();
@@ -208,7 +242,12 @@ fn signed_in_session(call: &Call<'_>, quit: &AtomicBool, send: &dyn Fn(Progress)
     if !current["session"].is_null() {
         return Ok(current);
     }
-    let attempt = call("auth.device.start", json!({}), 30)?;
+    let provider = choose_provider(call, quit, send)?;
+    let start_params = match &provider {
+        Some(idp) => json!({ "providerIdpId": idp }),
+        None => json!({}),
+    };
+    let attempt = call("auth.device.start", start_params, 30)?;
     let attempt_id = attempt["attemptId"].clone();
     let text = |key: &str| attempt[key].as_str().unwrap_or("").to_owned();
     send(Progress::SignIn {
@@ -235,6 +274,59 @@ fn signed_in_session(call: &Call<'_>, quit: &AtomicBool, send: &dyn Fn(Progress)
     }
     send(Progress::Starting("Signing in".into()));
     call("auth.device.complete", json!({"attemptId": attempt_id, "staySignedIn": true}), 30)
+}
+
+/// Picks the sign-in provider before the device-code flow. With a single provider and healthy
+/// discovery it returns straight away (the original NVIDIA-only path); otherwise it asks the UI
+/// and waits. Returns the chosen `idpId`, or `None` to let the core use its own default.
+fn choose_provider(call: &Call<'_>, quit: &AtomicBool, send: &dyn Fn(Progress)) -> Result<Option<String>, String> {
+    loop {
+        if quit.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Sign-in was cancelled".into());
+        }
+        let (providers, default, degraded) = discover_providers(call)?;
+        // One provider and a complete list: nothing to choose, keep the direct sign-in.
+        if providers.len() <= 1 && degraded.is_none() {
+            return Ok(providers.into_iter().next().map(|provider| provider.idp_id));
+        }
+        let (reply, answer) = std::sync::mpsc::channel();
+        send(Progress::ChooseProvider { providers, default, degraded, reply });
+        match answer.recv() {
+            Ok(ProviderPrompt::Pick(idp)) => return Ok(Some(idp)),
+            Ok(ProviderPrompt::Retry) => continue,
+            Ok(ProviderPrompt::Cancel) | Err(_) => return Err("Sign-in was cancelled".into()),
+        }
+    }
+}
+
+/// The providers `auth.providers.list` reports, the default's `idpId`, and a message when the
+/// list came back degraded (discovery failed and only cached or fallback entries remain). A
+/// degraded list is surfaced to the user rather than used to sign in silently.
+fn discover_providers(call: &Call<'_>) -> Result<(Vec<ProviderChoice>, Option<String>, Option<String>), String> {
+    let discovery = call("auth.providers.list", json!({}), 30)?;
+    let providers = discovery["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|provider| {
+            let idp_id = provider["idpId"].as_str()?.to_owned();
+            let code = provider["code"].as_str().unwrap_or_default().to_owned();
+            let display_name = provider["displayName"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| code.clone(), str::to_owned);
+            Some(ProviderChoice { idp_id, code, display_name })
+        })
+        .collect::<Vec<_>>();
+    let default = discovery["defaultProviderIdpId"].as_str().map(str::to_owned);
+    let degraded = (discovery["discovery"]["state"] == "degraded").then(|| {
+        discovery["discovery"]["message"]
+            .as_str()
+            .filter(|message| !message.is_empty())
+            .unwrap_or("The sign-in provider list couldn't be loaded.")
+            .to_owned()
+    });
+    Ok((providers, default, degraded))
 }
 
 const PAGE: u64 = 100;
@@ -366,5 +458,101 @@ mod tests {
     fn genre_names_come_from_the_definitions_section() {
         let names = genre_names(&json!({"genres": {"metadataKind": "genres", "items": [{"genre": "RPG", "label": "Role-Playing"}, {"genre": "X"}]}}));
         assert_eq!(names, HashMap::from([("RPG".to_owned(), "Role-Playing".to_owned())]));
+    }
+
+    #[test]
+    fn discover_providers_parses_the_list_and_default() {
+        let call = |_method: &str, _params: Value, _secs: u64| -> Result<Value, String> {
+            Ok(json!({
+                "providers": [
+                    {"idpId": "nv", "code": "NVIDIA", "displayName": "NVIDIA"},
+                    {"idpId": "dg", "code": "DIGEVO", "displayName": "Digevo"},
+                ],
+                "defaultProviderIdpId": "nv",
+                "discovery": {"state": "ready", "message": null},
+            }))
+        };
+        let (providers, default, degraded) = discover_providers(&call).unwrap();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[1].idp_id, "dg");
+        assert_eq!(providers[1].display_name, "Digevo");
+        assert_eq!(default.as_deref(), Some("nv"));
+        assert!(degraded.is_none());
+    }
+
+    #[test]
+    fn discover_providers_falls_back_display_name_to_code_and_flags_degraded() {
+        let call = |_: &str, _: Value, _: u64| -> Result<Value, String> {
+            Ok(json!({
+                "providers": [{"idpId": "nv", "code": "NVIDIA", "displayName": ""}],
+                "defaultProviderIdpId": "nv",
+                "discovery": {"state": "degraded", "message": "Provider discovery failed"},
+            }))
+        };
+        let (providers, _default, degraded) = discover_providers(&call).unwrap();
+        assert_eq!(providers[0].display_name, "NVIDIA");
+        assert_eq!(degraded.as_deref(), Some("Provider discovery failed"));
+    }
+
+    #[test]
+    fn choose_provider_takes_the_only_provider_without_prompting() {
+        let call = |_: &str, _: Value, _: u64| -> Result<Value, String> {
+            Ok(json!({
+                "providers": [{"idpId": "nv", "code": "NVIDIA", "displayName": "NVIDIA"}],
+                "defaultProviderIdpId": "nv",
+                "discovery": {"state": "ready"},
+            }))
+        };
+        let quit = AtomicBool::new(false);
+        let prompted = std::cell::Cell::new(false);
+        let send = |_: Progress| prompted.set(true);
+        let chosen = choose_provider(&call, &quit, &send).unwrap();
+        assert_eq!(chosen.as_deref(), Some("nv"));
+        assert!(!prompted.get(), "a single provider must not prompt the user");
+    }
+
+    #[test]
+    fn choose_provider_prompts_when_several_and_returns_the_pick() {
+        let call = |_: &str, _: Value, _: u64| -> Result<Value, String> {
+            Ok(json!({
+                "providers": [
+                    {"idpId": "nv", "code": "NVIDIA", "displayName": "NVIDIA"},
+                    {"idpId": "dg", "code": "DIGEVO", "displayName": "Digevo"},
+                ],
+                "defaultProviderIdpId": "nv",
+                "discovery": {"state": "ready"},
+            }))
+        };
+        let quit = AtomicBool::new(false);
+        let send = |progress: Progress| {
+            if let Progress::ChooseProvider { providers, reply, .. } = progress {
+                let partner = providers.iter().find(|p| p.code == "DIGEVO").unwrap().idp_id.clone();
+                reply.send(ProviderPrompt::Pick(partner)).unwrap();
+            }
+        };
+        let chosen = choose_provider(&call, &quit, &send).unwrap();
+        assert_eq!(chosen.as_deref(), Some("dg"));
+    }
+
+    #[test]
+    fn choose_provider_prompts_on_degraded_discovery_even_with_one_provider() {
+        let call = |_: &str, _: Value, _: u64| -> Result<Value, String> {
+            Ok(json!({
+                "providers": [{"idpId": "nv", "code": "NVIDIA", "displayName": "NVIDIA"}],
+                "defaultProviderIdpId": "nv",
+                "discovery": {"state": "degraded", "message": "unreachable"},
+            }))
+        };
+        let quit = AtomicBool::new(false);
+        let prompted = std::cell::Cell::new(false);
+        let send = |progress: Progress| {
+            if let Progress::ChooseProvider { degraded, reply, .. } = progress {
+                prompted.set(degraded.is_some());
+                reply.send(ProviderPrompt::Cancel).unwrap();
+            }
+        };
+        let result = choose_provider(&call, &quit, &send);
+        assert!(prompted.get(), "degraded discovery must not sign in silently");
+        assert!(result.is_err());
     }
 }
