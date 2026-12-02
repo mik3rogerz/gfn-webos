@@ -1,10 +1,10 @@
 {
   "id": "io.github.gfnwebos",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "vendor": "gfn-webos",
   "type": "native",
   "main": "gfn-app",
-  "title": "GFN webOS (dev)",
+  "title": "GFN webOS (Digevo)",
   "appDescription": "Unofficial GeForce NOW client - not affiliated with NVIDIA",
   "icon": "icon.png",
   "iconColor": "#76b900",
