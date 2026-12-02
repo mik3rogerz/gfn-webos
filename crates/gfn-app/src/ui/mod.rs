@@ -149,6 +149,8 @@ pub struct App {
     core: Option<Arc<CoreClient>>,
     scope: Value,
     user: String,
+    /// The signed-in provider's display name ("NVIDIA", "Digevo"); shown in Settings only.
+    provider: String,
     sign_out: Option<Sender<()>>,
     runtime: MediaRuntime,
     updates: Updates,
@@ -205,6 +207,7 @@ impl App {
             core: None,
             scope: Value::Null,
             user: String::new(),
+            provider: String::new(),
             sign_out: None,
             runtime,
             updates,
@@ -413,9 +416,10 @@ impl App {
                 let qr = crate::qr::pixels(if uri_complete.is_empty() { &uri } else { &uri_complete });
                 self.screen = Screen::SignIn { code, uri, qr, texture: None };
             }
-            account::Progress::SignedIn { core, user, scope, sign_out } => {
+            account::Progress::SignedIn { core, user, provider, scope, sign_out } => {
                 self.core = Some(core);
                 self.user = user;
+                self.provider = provider;
                 self.scope = scope;
                 self.sign_out = Some(sign_out);
                 self.screen = Screen::Starting("Loading your library".into());
@@ -1438,12 +1442,8 @@ impl App {
         let values: Vec<String> = SettingRow::ALL.iter().map(|&row| self.setting_value(row)).collect();
         // Which sign-in provider the session uses (a service name such as "NVIDIA" or "Digevo"),
         // so the user can confirm on the TV they are on their alliance partner. No account data.
-        let provider = self.scope["providerDisplayName"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .or_else(|| self.scope["providerCode"].as_str().filter(|code| !code.is_empty()))
-            .unwrap_or("")
-            .to_owned();
+        // Kept out of the launch scope, which the core matches by exact equality.
+        let provider = self.provider.clone();
         let p = &mut self.painter;
         p.text(window, "Streaming settings", MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
         if !provider.is_empty() {

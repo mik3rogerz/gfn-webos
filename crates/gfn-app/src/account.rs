@@ -117,7 +117,7 @@ pub enum Progress {
     },
     SignIn { code: String, uri: String, uri_complete: String },
     /// A message on `sign_out` signs this account out and starts a new sign-in.
-    SignedIn { core: Arc<CoreClient>, user: String, scope: Value, sign_out: Sender<()> },
+    SignedIn { core: Arc<CoreClient>, user: String, provider: String, scope: Value, sign_out: Sender<()> },
     Library(Vec<Game>),
     /// Genre code to display name, once known.
     Genres(HashMap<String, String>),
@@ -173,19 +173,16 @@ fn run(
     };
     loop {
         let session = signed_in_session(&call, quit, send)?;
-        let provider = &session["session"]["provider"];
-        let scope = json!({
-            "generation": session["generation"],
-            "userId": session["session"]["user"]["userId"],
-            "providerIdpId": provider["idpId"],
-            // Shown in Settings so the user can confirm which provider the session uses. These
-            // are service names (for example "NVIDIA" or "Digevo"), not account data.
-            "providerCode": provider["code"],
-            "providerDisplayName": provider["displayName"],
-        });
+        // The core compares this scope by exact equality against its own canonical
+        // {generation, providerIdpId, userId} when a game is launched, so it must carry those
+        // three fields and nothing else. The provider's display name is passed separately.
+        let scope = session_scope(&session);
+        // Shown in Settings so the user can confirm which provider the session uses. A service
+        // name (for example "NVIDIA" or "Digevo"), not account data, and never sent to the core.
+        let provider_name = session_provider_name(&session);
         let user = session["session"]["user"]["displayName"].as_str().unwrap_or("").to_owned();
         let (sign_out, sign_outs) = std::sync::mpsc::channel();
-        send(Progress::SignedIn { core: Arc::clone(&core), user, scope, sign_out });
+        send(Progress::SignedIn { core: Arc::clone(&core), user, provider: provider_name, scope, sign_out });
         send(Progress::Library(library(&call)?));
         // Codes stand in for names until (or unless) these arrive.
         match call("catalog.definitions.get", json!({}), 30) {
@@ -329,6 +326,29 @@ fn discover_providers(call: &Call<'_>) -> Result<(Vec<ProviderChoice>, Option<St
     Ok((providers, default, degraded))
 }
 
+/// The launch/account scope the shell sends with each request. The core matches it by exact
+/// equality against its own `{generation, providerIdpId, userId}`, so this must carry exactly
+/// those three fields: any extra key makes `session.create` fail with "different account context".
+fn session_scope(session: &Value) -> Value {
+    json!({
+        "generation": session["generation"],
+        "userId": session["session"]["user"]["userId"],
+        "providerIdpId": session["session"]["provider"]["idpId"],
+    })
+}
+
+/// The provider's display name for the Settings line ("NVIDIA", "Digevo"), falling back to its
+/// code. Kept out of the scope so it never reaches the core.
+fn session_provider_name(session: &Value) -> String {
+    let provider = &session["session"]["provider"];
+    provider["displayName"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .or_else(|| provider["code"].as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
 const PAGE: u64 = 100;
 const MAX_GAMES: usize = 1000;
 
@@ -458,6 +478,40 @@ mod tests {
     fn genre_names_come_from_the_definitions_section() {
         let names = genre_names(&json!({"genres": {"metadataKind": "genres", "items": [{"genre": "RPG", "label": "Role-Playing"}, {"genre": "X"}]}}));
         assert_eq!(names, HashMap::from([("RPG".to_owned(), "Role-Playing".to_owned())]));
+    }
+
+    #[test]
+    fn session_scope_carries_only_the_core_canonical_fields() {
+        // The core builds its scope as {generation, providerIdpId, userId} and compares by exact
+        // equality on launch; any extra key breaks session.create ("different account context").
+        let session = json!({
+            "generation": 7,
+            "session": {
+                "user": {"userId": "u-123", "displayName": "Someone"},
+                "provider": {"idpId": "dg", "code": "DIGEVO", "displayName": "Digevo"},
+            },
+        });
+        let scope = session_scope(&session);
+        let object = scope.as_object().expect("scope is a JSON object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["generation", "providerIdpId", "userId"]);
+        assert_eq!(scope["providerIdpId"], json!("dg"));
+        assert_eq!(scope["userId"], json!("u-123"));
+        assert_eq!(scope["generation"], json!(7));
+        // No provider code or display name leaks into the scope.
+        assert!(scope.get("providerCode").is_none());
+        assert!(scope.get("providerDisplayName").is_none());
+    }
+
+    #[test]
+    fn session_provider_name_prefers_display_name_then_code() {
+        let with_name = json!({"session": {"provider": {"code": "DIGEVO", "displayName": "Digevo"}}});
+        assert_eq!(session_provider_name(&with_name), "Digevo");
+        let code_only = json!({"session": {"provider": {"code": "DIGEVO", "displayName": ""}}});
+        assert_eq!(session_provider_name(&code_only), "DIGEVO");
+        let bare = json!({"session": {"provider": {}}});
+        assert_eq!(session_provider_name(&bare), "");
     }
 
     #[test]
