@@ -1,3 +1,35 @@
+# GFN webOS (Digevo) — a fork
+
+This is an unofficial fork of [duffpl/gfn-webos](https://github.com/duffpl/gfn-webos), a native
+GeForce NOW client for LG webOS TVs. The fork adds sign-in through GeForce NOW alliance partners,
+so it can be used with a partner account such as **Digevo** (Colombia), not only an NVIDIA account.
+
+What this fork changes:
+- **Provider choice before the QR code.** A screen lets you pick your sign-in provider — NVIDIA or
+  an alliance partner such as Digevo — before the device-code / QR sign-in.
+- **Alliance sign-in.** The chosen provider's `providerIdpId` is sent in `auth.device.start`, and
+  Settings shows a "Signed in through …" line for the active provider.
+- **Launch scope fix.** Starting a game now sends only the core's canonical launch fields
+  (`generation`, `providerIdpId` and `userId`). Before, extra fields made launches fail with
+  "This launch belongs to a different account context".
+- **Icon.** The app icon is based on the OpenNOW logo on a dark background.
+
+Tested on an **LG OLED C1** (webOS 6, software 03.53.45) in Developer Mode: sign-in with Digevo,
+games that start, and a Performance plan.
+
+## Installing
+
+Download the `.ipk` from this fork's [Releases](../../releases) and install it in Developer Mode
+with [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop).
+
+## Not affiliated
+
+This is a personal, unofficial project. It is not affiliated with, endorsed by, or supported by
+NVIDIA, LG, Digevo, or the original author of gfn-webos. The original project is
+[duffpl/gfn-webos](https://github.com/duffpl/gfn-webos).
+
+---
+
 # gfn-webos
 
 An unofficial, native GeForce NOW client for LG webOS TVs. Not affiliated with NVIDIA or LG.
