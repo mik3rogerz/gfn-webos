@@ -14,7 +14,7 @@ use gfn_sdl::{InputEvent, Texture, Window};
 use gfn_sink::MediaRuntime;
 use serde_json::Value;
 
-use crate::account::{self, Game};
+use crate::account::{self, Game, ProviderChoice, ProviderPrompt};
 use crate::art;
 use crate::bluetooth::{self, Command, Status};
 use crate::release::Release;
@@ -107,6 +107,10 @@ enum Action {
     Takeover(Takeover),
     Bluetooth(Command),
     SignOut,
+    /// Sign in with this provider's `idpId`.
+    PickProvider(String),
+    /// Load the sign-in provider list again.
+    RetryProviders,
     Exit,
 }
 
@@ -158,6 +162,8 @@ pub struct App {
     settings_focus: usize,
     /// The conflict question the session thread is waiting on.
     takeover: Option<Sender<Takeover>>,
+    /// The provider choice the account thread is waiting on, before sign-in.
+    provider_prompt: Option<Sender<ProviderPrompt>>,
     /// The stream statistics panel; kept across sessions.
     stats_visible: bool,
     profile: Option<Profile>,
@@ -211,6 +217,7 @@ impl App {
             settings_path,
             settings_focus: 0,
             takeover: None,
+            provider_prompt: None,
             stats_visible: false,
             profile: None,
             stats: None,
@@ -238,6 +245,17 @@ impl App {
                 uri: "https://static-login.nvidia.com/service/gfn/pin".into(),
                 uri_complete: "https://static-login.nvidia.com/service/gfn/pin?user_code=KX7P-Q2MD".into(),
             }),
+            "provider" => {
+                self.screen = Screen::Starting("Choose how to sign in".into());
+                self.menu = Some(provider_menu(
+                    &[
+                        ProviderChoice { idp_id: "nvidia".into(), code: "NVIDIA".into(), display_name: "NVIDIA".into() },
+                        ProviderChoice { idp_id: "digevo".into(), code: "DIGEVO".into(), display_name: "Digevo".into() },
+                    ],
+                    Some("nvidia"),
+                    None,
+                ));
+            }
             "queue" => {
                 self.screen = Screen::Launching { title: "Against the Storm".into(), status: String::new(), queue: Some(14) };
             }
@@ -295,7 +313,7 @@ impl App {
             "notes" => self.preview_update(true),
             other => {
                 return Err(format!(
-                    "--preview {other}: one of signin, queue, launching, conflict, menu, stats, keyboard, error, controllers, settings, library, genres, detail, viewer, update, notes"
+                    "--preview {other}: one of signin, provider, queue, launching, conflict, menu, stats, keyboard, error, controllers, settings, library, genres, detail, viewer, update, notes"
                 ));
             }
         }
@@ -336,6 +354,9 @@ impl App {
         self.quitting = true;
         if let Some(reply) = self.takeover.take() {
             let _ = reply.send(Takeover::Cancel);
+        }
+        if let Some(reply) = self.provider_prompt.take() {
+            let _ = reply.send(ProviderPrompt::Cancel);
         }
         match &self.session {
             Some(handle) => {
@@ -383,6 +404,11 @@ impl App {
     fn account(&mut self, progress: account::Progress) {
         match progress {
             account::Progress::Starting(status) => self.screen = Screen::Starting(status),
+            account::Progress::ChooseProvider { providers, default, degraded, reply } => {
+                self.provider_prompt = Some(reply);
+                self.menu = Some(provider_menu(&providers, default.as_deref(), degraded.as_deref()));
+                self.screen = Screen::Starting("Choose how to sign in".into());
+            }
             account::Progress::SignIn { code, uri, uri_complete } => {
                 let qr = crate::qr::pixels(if uri_complete.is_empty() { &uri } else { &uri_complete });
                 self.screen = Screen::SignIn { code, uri, qr, texture: None };
@@ -706,6 +732,18 @@ impl App {
                 }
             }
             Action::Bluetooth(command) => self.bluetooth.send(command),
+            Action::PickProvider(idp) => {
+                if let Some(reply) = self.provider_prompt.take() {
+                    let _ = reply.send(ProviderPrompt::Pick(idp));
+                }
+                self.screen = Screen::Starting("Signing in".into());
+            }
+            Action::RetryProviders => {
+                if let Some(reply) = self.provider_prompt.take() {
+                    let _ = reply.send(ProviderPrompt::Retry);
+                }
+                self.screen = Screen::Starting("Loading sign-in options".into());
+            }
             Action::SignOut => {
                 if let Some(sign_out) = self.sign_out.take()
                     && sign_out.send(()).is_ok()
@@ -1398,8 +1436,19 @@ impl App {
     fn draw_settings(&mut self, window: &mut Window) {
         let focus = self.settings_focus.min(SettingRow::ALL.len() - 1);
         let values: Vec<String> = SettingRow::ALL.iter().map(|&row| self.setting_value(row)).collect();
+        // Which sign-in provider the session uses (a service name such as "NVIDIA" or "Digevo"),
+        // so the user can confirm on the TV they are on their alliance partner. No account data.
+        let provider = self.scope["providerDisplayName"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.scope["providerCode"].as_str().filter(|code| !code.is_empty()))
+            .unwrap_or("")
+            .to_owned();
         let p = &mut self.painter;
         p.text(window, "Streaming settings", MARGIN, 64.0, 48.0, TEXT, true, Align::Left);
+        if !provider.is_empty() {
+            p.text(window, &format!("Signed in through {provider}"), CANVAS_W - MARGIN, 72.0, 28.0, DIM, false, Align::Right);
+        }
         footer(p, window, "Left/Right  Change     Back  Done");
         for (index, (row, value)) in SettingRow::ALL.iter().zip(&values).enumerate() {
             let rect = settings_row_rect(index);
@@ -1434,6 +1483,32 @@ struct MenuLayout {
     w: f32,
     h: f32,
     buttons_y: f32,
+}
+
+/// NVIDIA and any alliance partners (regional operators such as Digevo) the core discovered.
+/// The default provider takes the initial focus; Back falls back to it (or to NVIDIA, or exits)
+/// so the sign-in keeps moving. A degraded list shows why and offers a retry.
+fn provider_menu(providers: &[ProviderChoice], default: Option<&str>, degraded: Option<&str>) -> Menu {
+    let message = match degraded {
+        Some(reason) => {
+            format!("We couldn't load the full list of sign-in providers. {reason} Try again, or sign in with one of these.")
+        }
+        None => "Sign in with NVIDIA, or with your GeForce NOW alliance partner (your regional operator, such as Digevo).".to_owned(),
+    };
+    let mut items: Vec<(String, Action)> = providers
+        .iter()
+        .map(|provider| (provider.display_name.clone(), Action::PickProvider(provider.idp_id.clone())))
+        .collect();
+    if degraded.is_some() {
+        items.push(("Try again".into(), Action::RetryProviders));
+    }
+    let back = default
+        .map(|idp| Action::PickProvider(idp.to_owned()))
+        .or_else(|| providers.iter().find(|p| p.code == "NVIDIA").map(|p| Action::PickProvider(p.idp_id.clone())))
+        .unwrap_or(Action::Exit);
+    let mut menu = Menu::new("Choose how to sign in", message, items, back);
+    menu.focus = default.and_then(|idp| providers.iter().position(|p| p.idp_id == idp)).unwrap_or(0);
+    menu
 }
 
 fn conflict_menu(running: &str, wanted: &str) -> Menu {
